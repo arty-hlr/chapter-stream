@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Chapter stream</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Arial, sans-serif;
+         background:#141414; color:#eee; display:flex; align-items:center; justify-content:center;
+         min-height:100vh; }
+  .card { width:min(680px, 92vw); background:#1d1d1d; border-radius:14px; padding:20px 22px 16px;
+          box-shadow:0 10px 30px rgba(0,0,0,.5); }
+  h1 { font-size:17px; font-weight:600; margin:0 0 4px; }
+  .sub { font-size:13px; color:#9aa0a6; margin:0 0 16px; min-height:18px; }
+  audio { width:100%; }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:10px;
+         margin-top:10px; font-size:12px; color:#9aa0a6; }
+  .bar { height:6px; background:#2c2c2c; border-radius:2px; overflow:hidden; margin-top:10px; }
+  .bar > i { display:block; height:100%; width:0; background:#4f8cff; transition:width .4s; }
+  .buf { height:6px; background:#2c2c2c; border-radius:2px; overflow:hidden; margin-top:5px; }
+  .buf > i { display:block; height:100%; width:0; background:#2f6a3f; transition:width .3s; }
+  button { background:#2c2c2c; color:#eee; border:1px solid #3a3a3a; border-radius:8px;
+           padding:6px 11px; font-size:12px; cursor:pointer; }
+  button:hover { background:#363636; }
+  button[hidden] { display:none; }
+  button.on { background:#3b6fd4; border-color:#3b6fd4; color:#fff; }
+  #speeds { display:flex; gap:6px; align-items:center; }
+  #speeds span { margin-right:2px; }
+  ul { list-style:none; padding:0; margin:12px 0 0; }
+  li { padding:9px 10px; border-radius:8px; background:#242424; margin-bottom:6px;
+       display:flex; justify-content:space-between; gap:10px; font-size:13px; }
+  li a { color:#9ecbff; text-decoration:none; }
+  li span { color:#9aa0a6; font-size:12px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1 id="title">Chapter stream</h1>
+  <p class="sub" id="status">connecting…</p>
+  <audio id="audio" controls preload="auto" playsinline hidden></audio>
+  <div class="row">
+    <span id="progress"></span>
+    <span id="speeds">
+      <span>speed</span>
+      <button data-rate="1">1×</button>
+      <button data-rate="1.25">1.25×</button>
+      <button data-rate="1.5">1.5×</button>
+    </span>
+  </div>
+  <div class="bar" title="rendering progress"><i id="barFill"></i></div>
+  <div class="buf" title="audio buffered ahead of the playhead"><i id="bufFill"></i></div>
+  <div class="row"><span></span><button id="stop" hidden>Stop rendering</button></div>
+  <ul id="jobs"></ul>
+</div>
+<script src="/player/hls.min.js"></script>
+<script>
+const params = new URLSearchParams(location.search);
+const audio  = document.getElementById("audio");
+const statusEl = document.getElementById("status");
+const progressEl = document.getElementById("progress");
+const barFill = document.getElementById("barFill");
+const bufFill = document.getElementById("bufFill");
+const jobsUl = document.getElementById("jobs");
+
+// Wait until this much audio exists before starting playback: the cushion that
+// absorbs a slow TTS part without an audible stall.
+const START_BUFFER = 20;
+const LOW_BUFFER = 4;
+
+let hls = null, path = null, job = null, complete = false;
+let started = false, autoplayBlocked = false, fatalError = null;
+let manifestLoaded = false, netRetries = 0, srcUrl = null;
+
+const fmt = s => { s = Math.round(s || 0); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+
+function bufferedAhead() {
+  const t = audio.currentTime;
+  for (let i = 0; i < audio.buffered.length; i++) {
+    if (audio.buffered.start(i) - 0.25 <= t && t <= audio.buffered.end(i)) {
+      return Math.max(0, audio.buffered.end(i) - t);
+    }
+  }
+  return 0;
+}
+
+function renderStatus() {
+  if (fatalError) { statusEl.textContent = fatalError; return; }
+  const ahead = bufferedAhead();
+
+  if (!started) {
+    if (autoplayBlocked) {
+      statusEl.textContent = `ready · ${fmt(ahead)} ahead — press play`;
+    } else if (!manifestLoaded || (!complete && ahead < START_BUFFER)) {
+      // One part is not always enough: wait for the cushion, however many parts that takes.
+      statusEl.textContent = `waiting for enough audio · ${fmt(ahead)} of ${fmt(START_BUFFER)}`;
+    } else {
+      statusEl.textContent = `ready · ${fmt(ahead)} ahead`;
+    }
+    return;
+  }
+
+  const state = audio.paused ? "paused" : (ahead < LOW_BUFFER ? "waiting" : "playing");
+  statusEl.textContent = `${state} · ${fmt(ahead)} ahead`;
+}
+
+function updateBars() {
+  const ahead = bufferedAhead();
+  bufFill.style.width = Math.min(100, (ahead / START_BUFFER) * 100) + "%";
+  renderStatus();
+}
+
+async function tryAutostart() {
+  if (started) return;
+  if (bufferedAhead() < START_BUFFER && !complete) return;
+  started = true;
+  try {
+    await audio.play();
+    autoplayBlocked = false;
+  } catch {
+    autoplayBlocked = true;                 // needs a gesture; retried on any click
+    started = false;
+  }
+  renderStatus();
+}
+
+// Any interaction unlocks playback in browsers that block autoplay.
+["click", "keydown", "touchstart"].forEach(ev =>
+  document.addEventListener(ev, () => { if (autoplayBlocked || !started) tryAutostart(); }, { passive: true }));
+
+audio.addEventListener("timeupdate", updateBars);
+audio.addEventListener("progress", updateBars);
+audio.addEventListener("waiting", () => { renderStatus(); });
+audio.addEventListener("stalled", () => { renderStatus(); });
+audio.addEventListener("playing", () => { started = true; autoplayBlocked = false; renderStatus(); });
+audio.addEventListener("play", () => { started = true; renderStatus(); });
+audio.addEventListener("pause", renderStatus);
+audio.addEventListener("ended", () => { statusEl.textContent = "finished"; });
+
+setInterval(() => { updateBars(); tryAutostart(); }, 700);
+
+// ---- speed control (persisted)
+function setRate(r) {
+  audio.playbackRate = r;
+  localStorage.setItem("chapterRate", String(r));
+  document.querySelectorAll("#speeds button").forEach(b =>
+    b.classList.toggle("on", parseFloat(b.dataset.rate) === r));
+}
+document.querySelectorAll("#speeds button").forEach(b =>
+  b.addEventListener("click", () => setRate(parseFloat(b.dataset.rate))));
+audio.playbackRate = parseFloat(localStorage.getItem("chapterRate") || "1");
+document.querySelectorAll("#speeds button").forEach(b =>
+  b.classList.toggle("on", parseFloat(b.dataset.rate) === audio.playbackRate));
+
+// ---- job state
+async function pollJob() {
+  try {
+    const st = await (await fetch("/api/status")).json();
+    job = st[path] || null;
+    if (job && job.state !== "running") complete = true;
+    document.getElementById("stop").hidden = !(job && job.state === "running");
+    if (job) {
+      const done = job.blocks_done || 0, total = job.blocks_total || 0;
+      progressEl.textContent = total ? `${done}/${total} parts rendered` : "";
+      barFill.style.width = (total ? Math.round(100 * done / total) : 0) + "%";
+    }
+    renderStatus();
+  } catch {}
+}
+
+document.getElementById("stop").addEventListener("click", async () => {
+  const btn = document.getElementById("stop");
+  btn.disabled = true;
+  btn.textContent = "stopping…";
+  try {
+    await fetch("/api/stop", { method: "POST", headers: { "Content-Type": "application/json" },
+                               body: JSON.stringify({ path }) });
+  } catch {}
+  setTimeout(pollJob, 1500);
+});
+
+function bootstrap() {
+  statusEl.textContent = "looking up chapters…";
+  fetch("/api/status").then(r => r.json()).then(st => {
+    const entries = Object.values(st).sort((a, b) => (b.started_at || "").localeCompare(a.started_at || ""));
+    if (!entries.length) { statusEl.textContent = "nothing rendered yet — start a chapter from the library"; return; }
+    jobsUl.innerHTML = entries.map(j =>
+      `<li><a href="/player?path=${encodeURIComponent(j.path)}">${j.title || j.path}</a>` +
+      `<span>${fmt(j.audio_seconds)} · ${j.blocks_done}/${j.blocks_total || "?"} parts</span></li>`).join("");
+    const pick = entries.find(j => j.state === "running") || entries[0];
+    location.replace(`/player?path=${encodeURIComponent(pick.path)}`);
+  }).catch(e => { statusEl.textContent = "could not reach the API: " + e.message; });
+}
+
+function start(p, title) {
+  path = p;
+  audio.hidden = false;
+  document.getElementById("title").textContent = title || p;
+  document.title = title || p;
+  if (!title) {
+    fetch("/api/status").then(r => r.json()).then(st => {
+      const j = st[p];
+      if (j && j.title) { document.getElementById("title").textContent = j.title; document.title = j.title; }
+    }).catch(()=>{});
+  }
+
+  if (window.Hls && Hls.isSupported()) {
+    hls = new Hls({
+      startPosition: 0,                  // always begin at the head of the chapter
+      liveSyncDurationCount: 3,
+      liveMaxLatencyDurationCount: 900,  // never yank the playhead around
+      maxLiveSyncPlaybackRate: 1,
+      maxBufferLength: 90,
+      maxMaxBufferLength: 300,
+      backBufferLength: 1800,
+      enableWorker: true,
+    });
+    srcUrl = `/${p}/index.m3u8`;
+    hls.attachMedia(audio);
+    // A fresh job has no playlist for the first seconds: wait for it rather than
+    // letting hls.js burn through its own retry budget on 404s.
+    (async () => {
+      for (let i = 0; i < 300; i++) {
+        try {
+          const r = await fetch(srcUrl, { cache: "no-store" });
+          if (r.ok) break;
+        } catch {}
+        await new Promise(res => setTimeout(res, 1000));
+      }
+      hls.loadSource(srcUrl);
+    })();
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      manifestLoaded = true; netRetries = 0; fatalError = null;
+      audio.currentTime = 0;
+    });
+    hls.on(Hls.Events.LEVEL_LOADED, (_e, data) => {
+      if (!data.details.live) { complete = true; renderStatus(); }
+    });
+    hls.on(Hls.Events.ERROR, (_e, data) => {
+      if (!data.fatal) return;
+      if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+        // A fresh job has no playlist for the first seconds: keep retrying quietly.
+        netRetries += 1;
+        if (netRetries > 20) {
+          fatalError = "stream unavailable at this path — giving up";
+          statusEl.textContent = fatalError;
+          return;
+        }
+        // Before the first playlist exists, startLoad() cannot help: reload the source.
+        setTimeout(() => { if (manifestLoaded) hls.startLoad(); else hls.loadSource(srcUrl); }, 2000);
+      } else {
+        fatalError = "player error: " + data.details;
+        statusEl.textContent = fatalError;
+        setTimeout(() => location.reload(), 3000);
+      }
+    });
+  } else if (audio.canPlayType("application/vnd.apple.mpegurl")) {
+    audio.src = `/${p}/index.m3u8`;      // native HLS (Safari/iOS)
+    audio.addEventListener("loadedmetadata", tryAutostart);
+  } else {
+    statusEl.textContent = "HLS is not supported by this browser";
+    return;
+  }
+
+  updateBars();
+  pollJob();
+  setInterval(pollJob, 5000);
+}
+
+if (params.get("path")) start(params.get("path").replace(/[^a-zA-Z0-9_\-/]/g, ""), params.get("title"));
+else bootstrap();
+</script>
+</body>
+</html>
