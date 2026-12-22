@@ -1,0 +1,29 @@
+# Example deployment: Traefik in front, the knowledge library and the audio
+# directory as bind mounts. Adjust the paths and the TTS endpoint to your setup.
+services:
+  chapter-stream:
+    build: .
+    container_name: chapter-stream
+    restart: unless-stopped
+    environment:
+      TTS_URL: https://audio.example.lan/v1/audio/speech
+      TTS_API_KEY: audio
+      TTS_MODEL: omnivoice
+      # Set to 0 if the TTS host serves a certificate your container trusts.
+      TTS_INSECURE: "1"
+      SEG_SECONDS: "2"
+    volumes:
+      - ./media:/data
+      - /path/to/knowledge:/knowledge:ro
+    networks:
+      - proxy
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.chapterstream.rule: Host(`media.example.lan`)
+      traefik.http.routers.chapterstream.entrypoints: websecure
+      traefik.http.routers.chapterstream.tls: "true"
+      traefik.http.services.chapterstream.loadbalancer.server.port: "8080"
+
+networks:
+  proxy:
+    external: true

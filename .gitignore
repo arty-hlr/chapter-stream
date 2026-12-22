@@ -1,0 +1,11 @@
+media/
+data/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+*.m3u8
+*.m4s
+*.mp4
+.env

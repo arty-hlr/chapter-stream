@@ -1,0 +1,12 @@
+.git
+.github
+tests
+media
+data
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.ruff_cache
+README.md
+docker-compose.yml
+docker-compose.example.yml
